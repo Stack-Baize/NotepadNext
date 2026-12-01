@@ -39,7 +39,7 @@ DebugLogDock::DebugLogDock(QWidget *parent) :
     output = ui->txtDebugOutput;
     DebugManager::addMessageHandler(debugLogDockMessageHandler);
 
-    connect(this, &QDockWidget::visibilityChanged, this, [=](bool visible) {
+    connect(this, &QDockWidget::visibilityChanged, this, [=, this](bool visible) {
         if (visible) {
             ui->txtDebugOutput->horizontalScrollBar()->setValue(0);
         }
@@ -48,5 +48,9 @@ DebugLogDock::DebugLogDock(QWidget *parent) :
 
 DebugLogDock::~DebugLogDock()
 {
+    // Messages can still be logged after this dock is destroyed (e.g. during shutdown)
+    DebugManager::removeMessageHandler(debugLogDockMessageHandler);
+    output = Q_NULLPTR;
+
     delete ui;
 }

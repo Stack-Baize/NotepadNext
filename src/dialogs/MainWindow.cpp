@@ -81,6 +81,9 @@
 #include "MacroEditorDialog.h"
 
 #include "ZoomEventWatcher.h"
+#include "ShiftMiddleClickBlocker.h"
+#include "ShiftWheelToHorizontalScrollFilter.h"
+
 #include "FileDialogHelpers.h"
 
 #include "HtmlConverter.h"
@@ -94,7 +97,9 @@
 MainWindow::MainWindow(NotepadNextApplication *app) :
     ui(new Ui::MainWindow),
     app(app),
-    zoomEventWatcher(new ZoomEventWatcher(this))
+    zoomEventWatcher(new ZoomEventWatcher(this)),
+    shiftMiddleClickBlocker(new ShiftMiddleClickBlocker(this)),
+    shiftWheelToHorizontalScrollFilter(new ShiftWheelToHorizontalScrollFilter(this))
 {
     qInfo(Q_FUNC_INFO);
 
@@ -277,8 +282,8 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
         Finder f(editor);
         const UndoAction ua(editor);
 
-        f.setSearchText(QStringLiteral("\\R\\R+"));
-        f.setSearchFlags(SCFIND_REGEXP);
+        f.options().text = QStringLiteral("\\R\\R+");
+        f.options().flags = Scintilla::FindOption::RegExp;
         f.replaceAll(editor->eolString());
 
         // The regex will not entirely remove a blank first line
@@ -287,6 +292,8 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
         // Regex will also not delete the final blank line
         editor->deleteTrailingEmptyLines();
     });
+
+    connectEditorAction(ui->actionTrimTrailingSpace, &ScintillaNext::trimTrailingWhitespace);
 
     connectEditorAction(ui->actionRemoveDuplicateLines, &ScintillaNext::removeDuplicateLines);
     connectEditorAction(ui->actionRemoveConsecutiveDuplicateLines, &ScintillaNext::removeConsecutiveDuplicateLines);
@@ -414,6 +421,33 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
         if (f) {
             f->performPrevSearch();
         }
+    });
+
+    auto selectAndFind = [this](bool forward) {
+        auto editor = currentEditor();
+        auto range = editor->getContextText();
+
+        if (range.cpMin == range.cpMax)
+            return;
+
+        auto text = editor->get_text_range(range.cpMin, range.cpMax);
+
+        Finder f(editor);
+        f.options().text = QString::fromUtf8(text);
+        f.options().wrapAround = true;
+
+        FindResult result = forward ? f.findNext() : f.findPrev();
+
+        if (result)
+            editor->goToRange(result.range);
+    };
+
+    connect(ui->actionSelectandFindNext, &QAction::triggered, this, [this, selectAndFind]() {
+        selectAndFind(true);
+    });
+
+    connect(ui->actionSelectandFindPrevious, &QAction::triggered, this, [this, selectAndFind]() {
+        selectAndFind(false);
     });
 
     connect(ui->actionQuickFind, &QAction::triggered, this, [this]() {
@@ -707,6 +741,9 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
         showEditorZoomLevelIndicator();
     });
     connect(ui->actionZoomOut, &QAction::triggered, this, [this]() {
+        // Scintilla can zoom out to "-10" but on a screen with fractional scaling it throws a lot of Qt warnings
+        if (zoomLevel == -9) return;
+
         for (ScintillaNext *editor : editors()) {
             editor->zoomOut();
         }
@@ -728,7 +765,7 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
     connect(zoomEventWatcher, &ZoomEventWatcher::zoomOut, ui->actionZoomOut, &QAction::trigger);
 
     connectEditorAction(ui->actionFoldAll, &ScintillaNext::foldAll, SC_FOLDACTION_CONTRACT | SC_FOLDACTION_CONTRACT_EVERY_LEVEL);
-    connectEditorAction(ui->actionFoldAll, &ScintillaNext::foldAll, SC_FOLDACTION_EXPAND | SC_FOLDACTION_CONTRACT_EVERY_LEVEL);
+    connectEditorAction(ui->actionUnfoldAll, &ScintillaNext::foldAll, SC_FOLDACTION_EXPAND | SC_FOLDACTION_CONTRACT_EVERY_LEVEL);
 
     connectEditorAction(ui->actionFoldLevel1, &ScintillaNext::foldAllLevels, 0);
     connectEditorAction(ui->actionFoldLevel2, &ScintillaNext::foldAllLevels, 1);
@@ -1627,24 +1664,11 @@ void MainWindow::showFindReplaceDialog(int index)
     // the FindReplaceDialog's editor pointer needs updated...
 
     // Get any selected text
-    if (!editor->selectionEmpty()) {
-        int selection = editor->mainSelection();
-        int start = editor->selectionNStart(selection);
-        int end = editor->selectionNEnd(selection);
-        if (end > start) {
-            auto selText = editor->get_text_range(start, end);
-            frd->setFindString(QString::fromUtf8(selText));
-        }
-    }
-    else {
-        int start = editor->wordStartPosition(editor->currentPos(), true);
-        int end = editor->wordEndPosition(editor->currentPos(), true);
-        if (end > start) {
-            editor->setSelectionStart(start);
-            editor->setSelectionEnd(end);
-            auto selText = editor->get_text_range(start, end);
-            frd->setFindString(QString::fromUtf8(selText));
-        }
+    auto range = editor->getContextText();
+    if (range.cpMin != range.cpMax) {
+        editor->goToRange(range);
+        auto text = editor->get_text_range(range.cpMin, range.cpMax);
+        frd->setFindString(QString::fromUtf8(text));
     }
 
     frd->setTab(index);
@@ -1783,11 +1807,11 @@ void MainWindow::updateDocumentBasedUi(Scintilla::Update updated)
 
     // TODO: what if this is triggered by an editor that is not the active editor?
 
-    if (Scintilla::FlagSet(updated, Scintilla::Update::Content)) {
+    if (Scintilla::FlagSet(updated, Scintilla::Update::Text)) {
         updateSelectionBasedUi(editor);
     }
 
-    if (Scintilla::FlagSet(updated, Scintilla::Update::Content) || Scintilla::FlagSet(updated, Scintilla::Update::Selection)) {
+    if (Scintilla::FlagSet(updated, Scintilla::Update::Text) || Scintilla::FlagSet(updated, Scintilla::Update::Selection)) {
         updateContentBasedUi(editor);
     }
 }
@@ -1818,8 +1842,15 @@ void MainWindow::detectLanguage(ScintillaNext *editor)
     qInfo(Q_FUNC_INFO);
 
     if (!editor->isFile()) {
-        // Default to some specific language if it is not a file.
-        setLanguage(editor, "Text");
+        // Default to the user's preferred language if it is not a file.
+        QString language_name = app->getSettings()->defaultLanguage();
+
+        if (!app->getLanguages().contains(language_name)) {
+            qWarning("Unexpected DefaultLanguage: %s", qUtf8Printable(language_name));
+            language_name = QStringLiteral("Text");
+        }
+
+        setLanguage(editor, language_name);
         return;
     }
     else {
@@ -2095,6 +2126,13 @@ void MainWindow::addEditor(ScintillaNext *editor)
     connect(editor, &ScintillaNext::renamed, this, [=, this]() { updateFileStatusBasedUi(editor); });
     connect(editor, &ScintillaNext::updateUi, this, &MainWindow::updateDocumentBasedUi);
 
+    // Scintilla pastes the primary selection on middle-click. Suppress an
+    // accidental wheel-button press while Shift is held for horizontal scrolling.
+    editor->viewport()->installEventFilter(shiftMiddleClickBlocker);
+
+    // Translate shift+vertical wheel to vertical
+    editor->viewport()->installEventFilter(shiftWheelToHorizontalScrollFilter);
+
     // Watch for any zoom events (Ctrl+Scroll or pinch-to-zoom (Qt translates it as Ctrl+Scroll)) so that the event
     // can be handled before the ScintillaEditBase widget, so that it can be applied to all editors to keep zoom level equal.
     // NOTE: Need to install this on the scroll area's viewport, not on the editor widget itself...that was painful to learn
@@ -2158,6 +2196,15 @@ void MainWindow::checkForUpdates(bool silent)
     qInfo(Q_FUNC_INFO);
 
     QString url = "https://github.com/dail8859/NotepadNext/raw/master/updates.json";
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+    // updates.json only points to the x64 installer, so ARM64 builds check
+    // the "windows-arm64" key instead. Until that key is added to the json,
+    // the updater will never report an available update which effectively
+    // disables the auto updater rather than downloading a useless x64 installer.
+    QSimpleUpdater::getInstance()->setPlatformKey(url, "windows-arm64");
+#endif
+
     QSimpleUpdater::getInstance()->checkForUpdates(url);
 
     if (!silent) {

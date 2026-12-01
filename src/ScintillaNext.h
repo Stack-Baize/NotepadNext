@@ -71,6 +71,9 @@ public:
 
     void cutAllowLine();
 
+    Sci_CharacterRange getContextText();
+    Sci_CharacterRange wordAtPosition(int pos);
+
     void modifyFoldLevels(int level, int action);
     void foldAllLevels(int level);
     void unFoldAllLevels(int level);
@@ -88,6 +91,7 @@ public:
     void setName(const QString &name);
     QString getPath() const;
     QString getFilePath() const;
+    QString getToolTip() const;
 
     // NOTE: this is dangerous and should only be used in very rare situations
     void setFileInfo(const QString &filePath);
@@ -145,6 +149,8 @@ public slots:
     void removeDuplicateLines();
     void removeConsecutiveDuplicateLines();
 
+    void trimTrailingWhitespace();
+
 signals:
     void aboutToSave();
     void saved();
@@ -189,10 +195,10 @@ void ScintillaNext::forEachLineInSelection(int selection, Func callback)
 template<typename Func>
 void ScintillaNext::forEachMatchInRange(const QByteArray &text, Func callback, Sci_CharacterRange range)
 {
-    Sci_TextToFind ttf {range, text.constData(), {-1, -1}};
+    Sci_TextToFind ttf {range, text.constData(), {INVALID_POSITION, INVALID_POSITION}};
     int flags = searchFlags();
 
-    while (send(SCI_FINDTEXT, flags, reinterpret_cast<sptr_t>(&ttf)) != -1) {
+    while (send(SCI_FINDTEXT, flags, reinterpret_cast<sptr_t>(&ttf)) != INVALID_POSITION) {
         if(ttf.chrgText.cpMin == ttf.chrgText.cpMax)
             break;
         ttf.chrg.cpMin = callback(ttf.chrgText.cpMin, ttf.chrgText.cpMax);

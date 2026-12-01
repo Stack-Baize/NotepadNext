@@ -83,10 +83,23 @@ static QFileDevice::FileError writeToDisk(const QByteArray &data, const QString 
         return file.error();
     }
 
-    // Write actual data
-    if (file.write(data) == -1) {
-        qWarning("writeToDisk() failed writing data: %s", qPrintable(file.errorString()));
-        return file.error();
+    // TODO make this convert and write chunks rather than the entire thing
+    if (bom == ScintillaNext::BomType::Utf16LE) {
+        QStringEncoder encoder(QStringEncoder::Utf16LE);
+        const QString text = QString::fromUtf8(data);
+        const QByteArray encoded = encoder(text);
+
+        file.write(encoded);
+    }
+    else if (bom == ScintillaNext::BomType::Utf16BE) {
+        QStringEncoder encoder(QStringEncoder::Utf16BE);
+        const QString text = QString::fromUtf8(data);
+        const QByteArray encoded = encoder(text);
+
+        file.write(encoded);
+    }
+    else {
+        file.write(data);
     }
 
     return file.error();
@@ -212,6 +225,37 @@ void ScintillaNext::cutAllowLine()
     }
 }
 
+Sci_CharacterRange ScintillaNext::getContextText()
+{
+    if (!selectionEmpty()) {
+        if (selections() == 1) {
+            int start = selectionStart();
+            int end = selectionEnd();
+
+            if (end - start < 1024 &&
+                lineFromPosition(start) == lineFromPosition(end)) {
+                return { start, end };
+            }
+        }
+
+        return { INVALID_POSITION, INVALID_POSITION };
+    }
+
+    return wordAtPosition(currentPos());
+}
+
+Sci_CharacterRange ScintillaNext::wordAtPosition(int pos)
+{
+    int start = wordStartPosition(pos, true);
+    int end = wordEndPosition(pos, true);
+
+    if (end > start) {
+        return { start, end };
+    }
+
+    return { INVALID_POSITION, INVALID_POSITION };
+}
+
 void ScintillaNext::modifyFoldLevels(int level, int action)
 {
     const int totalLines = lineCount();
@@ -311,19 +355,25 @@ QString ScintillaNext::getFilePath() const
     return QDir::toNativeSeparators(fileInfo.canonicalFilePath());
 }
 
+QString ScintillaNext::getToolTip() const
+{
+    return isFile() ? getFilePath() : getName();
+}
+
 void ScintillaNext::setFoldMarkers(const QString &type)
 {
-    QMap<QString, QList<int>> map{
+    static const QMap<QString, QList<int>> map{
         {"simple", {SC_MARK_MINUS, SC_MARK_PLUS, SC_MARK_EMPTY, SC_MARK_EMPTY, SC_MARK_EMPTY, SC_MARK_EMPTY, SC_MARK_EMPTY}},
         {"arrow",  {SC_MARK_ARROWDOWN, SC_MARK_ARROW, SC_MARK_EMPTY, SC_MARK_EMPTY, SC_MARK_EMPTY, SC_MARK_EMPTY, SC_MARK_EMPTY}},
         {"circle", {SC_MARK_CIRCLEMINUS, SC_MARK_CIRCLEPLUS, SC_MARK_VLINE, SC_MARK_LCORNERCURVE, SC_MARK_CIRCLEPLUSCONNECTED, SC_MARK_CIRCLEMINUSCONNECTED, SC_MARK_TCORNERCURVE }},
         {"box",    {SC_MARK_BOXMINUS, SC_MARK_BOXPLUS, SC_MARK_VLINE, SC_MARK_LCORNER, SC_MARK_BOXPLUSCONNECTED, SC_MARK_BOXMINUSCONNECTED, SC_MARK_TCORNER }},
     };
 
-    if (!map.contains(type))
+    const auto it = map.constFind(type);
+    if (it == map.cend())
         return;
 
-    const auto types = map[type];
+    const QList<int> &types = it.value();
     markerDefine(SC_MARKNUM_FOLDEROPEN, types[0]);
     markerDefine(SC_MARKNUM_FOLDER, types[1]);
     markerDefine(SC_MARKNUM_FOLDERSUB, types[2]);
@@ -591,6 +641,17 @@ void ScintillaNext::removeConsecutiveDuplicateLines()
     replaceTarget(result.length(), result.constData());
 }
 
+void ScintillaNext::trimTrailingWhitespace()
+{
+    Finder f(this);
+    const UndoAction ua(this);
+
+    // $ alone only matches before \n, so handle CRLF and CR line endings explicitly
+    f.options().text = QStringLiteral("[ \\t]+(?=[\\r\\n]|$)");
+    f.options().flags = Scintilla::FindOption::RegExp;
+    f.replaceAll(QString());
+}
+
 void ScintillaNext::dragEnterEvent(QDragEnterEvent *event)
 {
     // Ignore all drag and drop events with urls and let the main application handle it
@@ -634,6 +695,8 @@ bool ScintillaNext::readFromDisk(QFile &file)
 
     QByteArray chunk;
     qint64 bytesRead;
+    QStringDecoder decoder;
+    QStringEncoder encoder = QStringEncoder(QStringEncoder::Utf8);
 
     bool first_read = true;
     do {
@@ -650,25 +713,45 @@ bool ScintillaNext::readFromDisk(QFile &file)
         // - determine space vs tabs
         // - determine indentation size
 
+        int offset = 0;
         if (first_read) {
             first_read = false;
 
             bomType = detectBom(chunk);
+            offset = bomLength(bomType);
 
-            if (bomType != BomType::None) {
-                qDebug("BOM found");
-            }
+            switch (bomType) {
+            case BomType::Utf16BE:
+                decoder = QStringDecoder(QStringDecoder::Utf16BE);
+                offset = 2;
+                break;
 
-            if (bomType == BomType::Utf8) {
-                chunk.remove(0, bomLength(bomType));
-            }
+            case BomType::Utf16LE:
+                decoder = QStringDecoder(QStringDecoder::Utf16LE);
+                offset = 2;
+                break;
 
-            if (bomType == BomType::Utf16BE || bomType == BomType::Utf16LE) {
-                // Um...ignore this for now?
+            case BomType::Utf8:
+                // No decoder needed since Scintilla expects UTF-8.
+                offset = 3;
+                break;
+
+            default:
+                break;
             }
         }
 
-        appendText(chunk.size(), chunk.constData());
+        QByteArrayView input(chunk.constData() + offset, chunk.size() - offset);
+
+        if (bomType == BomType::Utf16BE || bomType == BomType::Utf16LE) {
+            QString text = decoder(input);
+            QByteArray utf8 = encoder(text);
+
+            appendText(utf8.size(), utf8.constData());
+        } else {
+            // No conversion necessary.
+            appendText(input.size(), input.data());
+        }
     } while (!file.atEnd() && status() == SC_STATUS_OK);
 
     file.close();
